@@ -1,1005 +1,1061 @@
-"""
-Logic for curve fitting
-"""
+"""Logic and UI helpers for dose-response curve plotting with py50."""
 
-import streamlit as st
-import io
+from __future__ import annotations
+
+import math
+import warnings
+from typing import Any
+
+import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
-from matplotlib import pyplot as plt
-from py50 import PlotCurve
-from py50 import CBMARKERS, CBPALETTE
+import streamlit as st
+from py50 import CBMARKERS, CBPALETTE, PlotCurve
+
+from page.functions.common import (
+    download_png_button,
+    fig_to_png_bytes,
+    filter_user_warnings,
+)
+
+PLOT_TYPES: tuple[str, ...] = ("Single Plot", "Multi-Curve Plot", "Grid Plot")
+PLOT_CAPTIONS: tuple[str, ...] = (
+    "Classic single-compound dose-response curve",
+    "Overlay all compounds on one plot",
+    "Individual curves arranged in a tidy grid",
+)
+CONC_UNITS: tuple[str, ...] = ("µM", "nM", "pM")
+DEFAULT_XSCALE_TICKS: dict[str, tuple[float, float] | None] = {
+    "µM": (-2.5, 2.5),
+    "nM": None,
+    "pM": (3.0, 8.0),
+}
+XSCALE_PLACEHOLDERS: dict[str, str] = {
+    "µM": "-2.5, 2.5",
+    "nM": "0, 5",
+    "pM": "3, 8",
+}
+LEGEND_LOCATIONS: tuple[str, ...] = (
+    "best",
+    "upper right",
+    "upper left",
+    "lower left",
+    "lower right",
+    "right",
+    "center left",
+    "center right",
+    "lower center",
+    "upper center",
+    "center",
+)
+MARKER_OPTIONS: tuple[str, ...] = ("o", "^", "s", "D", "v", "<", ">", "p", "x", "+", "*")
+FONT_FAMILIES: tuple[str, ...] = ("DejaVu Sans", "sans-serif", "serif", "monospace")
+DPI_OPTIONS: tuple[int, ...] = (150, 300, 600)
+
+
+def get_default_xscale_ticks(conc_unit: str) -> tuple[float, float] | None:
+    """Return unit-aware default log10 x-axis tick exponents for py50 PlotCurve."""
+    return DEFAULT_XSCALE_TICKS.get(conc_unit, (-2.5, 2.5))
+
+
+def parse_xscale_ticks(
+    raw_input: str | None,
+    conc_unit: str,
+) -> tuple[tuple[float, float] | None, str | None]:
+    """Parse and validate comma-separated x-axis log10 exponent bounds.
+
+    Returns ``(ticks_tuple_or_none, warning_message_or_none)``.
+    """
+    default_ticks = get_default_xscale_ticks(conc_unit)
+    if raw_input is None or not raw_input.strip():
+        return default_ticks, None
+
+    parts = [token.strip() for token in raw_input.split(",")]
+    if len(parts) != 2 or any(not p for p in parts):
+        return (
+            default_ticks,
+            "Invalid X-axis boundaries. Enter two comma-separated numbers "
+            f"(for example `{XSCALE_PLACEHOLDERS.get(conc_unit, '-2.5, 2.5')}`). "
+            "Using the unit-aware default range instead.",
+        )
+
+    try:
+        xmin = float(parts[0])
+        xmax = float(parts[1])
+    except ValueError:
+        return (
+            default_ticks,
+            "X-axis boundaries must be numeric values separated by a comma "
+            f"(for example `{XSCALE_PLACEHOLDERS.get(conc_unit, '-2.5, 2.5')}`). "
+            "Using the unit-aware default range instead.",
+        )
+
+    if not (math.isfinite(xmin) and math.isfinite(xmax)) or xmin >= xmax:
+        return (
+            default_ticks,
+            "X-axis boundaries must be finite numbers with min < max "
+            f"(got `{xmin}, {xmax}`). Using the unit-aware default range instead.",
+        )
+
+    return (xmin, xmax), None
+
+
+def parse_csv_tokens(
+    raw_input: str | None,
+    default: tuple[str, ...],
+) -> list[str] | tuple[str, ...]:
+    """Split a comma-separated style string into non-empty tokens or return default."""
+    if raw_input is None or not raw_input.strip():
+        return default
+    tokens = [token.strip() for token in raw_input.split(",") if token.strip()]
+    return tokens if tokens else default
+
+
+def infer_default_ic50_columns(
+    columns: list[str],
+    saved_cols: dict[str, str] | None = None,
+) -> tuple[int, int, int]:
+    """Infer distinct default ``(name_idx, conc_idx, resp_idx)`` for an IC50 table."""
+    if len(columns) < 3:
+        raise ValueError("At least 3 columns are required.")
+
+    lowered = [str(col).strip().lower() for col in columns]
+    used: set[int] = set()
+
+    def _pick(saved_key: str, patterns: tuple[str, ...]) -> int | None:
+        if isinstance(saved_cols, dict):
+            saved_val = saved_cols.get(saved_key)
+            if saved_val in columns:
+                idx = columns.index(saved_val)
+                if idx not in used:
+                    used.add(idx)
+                    return idx
+        for pattern in patterns:
+            for idx, col_l in enumerate(lowered):
+                if idx not in used and pattern == col_l:
+                    used.add(idx)
+                    return idx
+        for pattern in patterns:
+            for idx, col_l in enumerate(lowered):
+                if idx not in used and pattern in col_l:
+                    used.add(idx)
+                    return idx
+        return None
+
+    name_idx = _pick(
+        "name",
+        ("compound name", "drug name", "compound", "drug", "name"),
+    )
+    conc_idx = _pick(
+        "conc",
+        ("compound conc", "drug concentration", "concentration", "conc", "dose"),
+    )
+    resp_idx = _pick(
+        "resp",
+        (
+            "% inhibition avg",
+            "inhibition avg",
+            "average response",
+            "avg response",
+            "avg",
+            "response",
+            "inhibition",
+        ),
+    )
+
+    def _fallback(idx: int | None) -> int:
+        if idx is not None:
+            return idx
+        for candidate in range(len(columns)):
+            if candidate not in used:
+                used.add(candidate)
+                return candidate
+        return 0
+
+    return _fallback(name_idx), _fallback(conc_idx), _fallback(resp_idx)
+
+
+def prepare_curve_dataframe(
+    df: pd.DataFrame,
+    name_col: str,
+    conc_col: str,
+    resp_col: str,
+) -> tuple[pd.DataFrame, int]:
+    """Validate and coerce selected curve columns to clean types.
+
+    Returns ``(clean_df, dropped_row_count)``.
+    """
+    subset = df[[name_col, conc_col, resp_col]].copy()
+    initial_rows = len(subset)
+
+    raw_names = subset[name_col]
+    valid_name = raw_names.notna() & (raw_names.astype(str).str.strip() != "")
+    subset[name_col] = raw_names.astype(str).str.strip()
+
+    subset[conc_col] = pd.to_numeric(subset[conc_col], errors="coerce")
+    subset[resp_col] = pd.to_numeric(subset[resp_col], errors="coerce")
+
+    valid_conc = subset[conc_col].notna() & np.isfinite(subset[conc_col])
+    valid_resp = subset[resp_col].notna() & np.isfinite(subset[resp_col])
+
+    cleaned = subset.loc[valid_name & valid_conc & valid_resp].reset_index(drop=True)
+    dropped = initial_rows - len(cleaned)
+    return cleaned, dropped
+
+
+def build_curve_figure(
+    df: pd.DataFrame,
+    *,
+    fig_type: str,
+    name_col: str,
+    conc_col: str,
+    resp_col: str,
+    query: str | None = None,
+    title: str | None = None,
+    titlesize: int = 16,
+    font_family: str = "DejaVu Sans",
+    xlabel: str = "",
+    ylabel: str = "",
+    axis_fontsize: int = 14,
+    conc_unit: str = "µM",
+    xscale: str = "log",
+    xscale_ticks: tuple[float, float] | None = (-2.5, 2.5),
+    ymax: float | None = None,
+    ymin: float | None = None,
+    line_color: str | list[str] | tuple[str, ...] = "black",
+    line_width: float = 1.5,
+    marker: str | list[str] | tuple[str, ...] = "o",
+    legend: bool = False,
+    legend_loc: str = "best",
+    box: bool = False,
+    box_target: str | None = None,
+    box_color: str = "gray",
+    box_intercept: float | None = 50.0,
+    conc_target: float | None = None,
+    hline: float | None = None,
+    hline_color: str = "gray",
+    vline: float | None = None,
+    vline_color: str = "gray",
+    column_num: int = 2,
+    figsize: tuple[float, float] = (8.0, 6.0),
+) -> tuple[plt.Figure, list[str]]:
+    """Build a py50 PlotCurve Figure inside a scoped Matplotlib rc_context.
+
+    Guarantees no stray Matplotlib figures remain open if py50 raises mid-render.
+    Returns ``(figure, filtered_user_warnings)``.
+    """
+    before_fignums = set(plt.get_fignums())
+    plot_data = PlotCurve(
+        data=df,
+        name_col=name_col,
+        concentration_col=conc_col,
+        response_col=resp_col,
+    )
+
+    try:
+        with plt.rc_context({"font.family": font_family}):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                if fig_type == "Single Plot":
+                    fig = plot_data.curve_plot(
+                        concentration_col=conc_col,
+                        response_col=resp_col,
+                        name_col=name_col,
+                        query=query,
+                        title=title,
+                        titlesize=titlesize,
+                        xlabel=xlabel,
+                        ylabel=ylabel,
+                        axis_fontsize=axis_fontsize,
+                        conc_unit=conc_unit,
+                        xscale=xscale,
+                        xscale_ticks=xscale_ticks,
+                        ymax=ymax,
+                        ymin=ymin,
+                        line_color=line_color,
+                        line_width=float(line_width),
+                        marker=marker,
+                        legend=legend,
+                        legend_loc=legend_loc,
+                        box=box,
+                        box_color=box_color,
+                        box_intercept=box_intercept,
+                        conc_target=conc_target,
+                        hline=hline,
+                        hline_color=hline_color,
+                        vline=vline,
+                        vline_color=vline_color,
+                        figsize=figsize,
+                        verbose=False,
+                    )
+                elif fig_type == "Multi-Curve Plot":
+                    fig = plot_data.multi_curve_plot(
+                        concentration_col=conc_col,
+                        response_col=resp_col,
+                        name_col=name_col,
+                        title=title,
+                        titlesize=titlesize,
+                        xlabel=xlabel,
+                        ylabel=ylabel,
+                        axis_fontsize=axis_fontsize,
+                        conc_unit=conc_unit,
+                        xscale=xscale,
+                        xscale_ticks=xscale_ticks,
+                        ymax=ymax,
+                        ymin=ymin,
+                        line_color=line_color,
+                        line_width=float(line_width),
+                        marker=marker,
+                        legend=legend,
+                        legend_loc=legend_loc,
+                        box_target=box_target,
+                        box_color=box_color,
+                        box_intercept=box_intercept,
+                        hline=hline,
+                        hline_color=hline_color,
+                        vline=vline,
+                        vline_color=vline_color,
+                        figsize=figsize,
+                        verbose=False,
+                    )
+                elif fig_type == "Grid Plot":
+                    fig = plot_data.grid_curve_plot(
+                        concentration_col=conc_col,
+                        response_col=resp_col,
+                        name_col=name_col,
+                        column_num=int(column_num),
+                        title=title,
+                        titlesize=titlesize,
+                        xlabel=xlabel,
+                        ylabel=ylabel,
+                        conc_unit=conc_unit,
+                        xscale=xscale,
+                        xscale_ticks=xscale_ticks,
+                        ymax=ymax,
+                        ymin=ymin,
+                        line_color=line_color,
+                        line_width=float(line_width),
+                        box=box,
+                        box_color=box_color,
+                        box_intercept=box_intercept,
+                        hline=hline,
+                        hline_color=hline_color,
+                        vline=vline,
+                        vline_color=vline_color,
+                        figsize=figsize,
+                        verbose=False,
+                    )
+                else:
+                    raise ValueError(f"Unsupported figure type: {fig_type!r}")
+    except Exception:
+        for num in set(plt.get_fignums()) - before_fignums:
+            plt.close(num)
+        raise
+
+    return fig, filter_user_warnings(caught)
 
 
 class Plot_Logic:
-    def __init__(self, data: pd.DataFrame = None):
+    """Orchestrates column validation, sidebar styling controls, and curve rendering."""
+
+    def __init__(self, data: pd.DataFrame | None = None):
         self.df = data
 
+    @staticmethod
     def label_plot_options(
-            self,
-            label_options,
-            plot_title_size,
-            plot_title,
-            font,
-            axis_fontsize,
-            xlabel,
-            ylabel,
-            ymax,
-            ymin,
-    ):
-        """
-        Function to organize plat label  options
-        """
-        if label_options:
-            # set the font name for a font family
-            if font is None:
-                plt.rcParams.update({"font.sans-serif": "DejaVu Sans"})
-            else:
-                plt.rcParams.update({"font.sans-serif": font})
+        *,
+        title: str | None = None,
+        titlesize: int | float | None = None,
+        font_family: str | None = None,
+        xlabel: str | None = None,
+        ylabel: str | None = None,
+        axis_fontsize: int | float | None = None,
+        ymax: int | float | None = None,
+        ymin: int | float | None = None,
+        default_titlesize: int = 16,
+        default_axis_fontsize: int = 14,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Normalize label & Y-limit options without coercing None to 0."""
+        clean_title = title.strip() if isinstance(title, str) and title.strip() else None
+        clean_font = (
+            font_family.strip()
+            if isinstance(font_family, str) and font_family.strip()
+            else "DejaVu Sans"
+        )
+        clean_titlesize = int(titlesize) if titlesize is not None else default_titlesize
+        clean_axis_fontsize = (
+            int(axis_fontsize) if axis_fontsize is not None else default_axis_fontsize
+        )
+        clean_ymax = float(ymax) if ymax is not None else None
+        clean_ymin = float(ymin) if ymin is not None else None
 
-            # Default label sizes
-            plot_title_size = plot_title_size if plot_title_size else 16
-            axis_fontsize = axis_fontsize if axis_fontsize else 14
+        warning_msg: str | None = None
+        if clean_ymin is not None and clean_ymax is not None and clean_ymin >= clean_ymax:
+            warning_msg = (
+                "Y-Axis Min must be less than Y-Axis Max. "
+                "Using automatic Y-axis limits instead."
+            )
+            clean_ymin = None
+            clean_ymax = None
 
-            # Y axis limit
-            ymax = 0 if ymax is None else int(ymax)
-            ymin = 0 if ymin is None else int(ymin)
-
-            # Return options
-            options = {
-                "plot_title": plot_title,
-                "plot_title_size": plot_title_size,
-                "axis_fontsize": axis_fontsize,
-                "xlabel": xlabel,
-                "ylabel": ylabel,
-                "ymax": ymax,
-                "ymin": ymin,
-            }
-            return options
-        else:
-            options = {
-                "plot_title": None,
-                "plot_title_size": 16,
-                "axis_fontsize": 14,
-                "xlabel": "",
-                "ylabel": "",
-                "ymax": None,
-                "ymin": None,
-            }
-            return options
+        options: dict[str, Any] = {
+            "title": clean_title,
+            "titlesize": clean_titlesize,
+            "font_family": clean_font,
+            "xlabel": xlabel if xlabel is not None else "",
+            "ylabel": ylabel if ylabel is not None else "",
+            "axis_fontsize": clean_axis_fontsize,
+            "ymax": clean_ymax,
+            "ymin": clean_ymin,
+        }
+        return options, warning_msg
 
     @staticmethod
-    def label_options_true(label_options):
+    def xscale_options(
+        xoptions: bool = True,
+        *,
+        key_prefix: str = "curves",
+    ) -> tuple[str, str, tuple[float, float] | None, str | None]:
+        """Render X-axis unit/scale/boundary widgets and return validated values.
+
+        Returns ``(conc_unit, xscale, xscale_ticks, warning_message_or_none)``.
         """
-        Function to for label_options input
-        """
-        plot_title = st.sidebar.text_input(
-            label="Plot Title", placeholder="Input Plot Title"
+        if not xoptions:
+            return "µM", "log", get_default_xscale_ticks("µM"), None
+
+        st.caption(
+            "Input concentrations in your table are assumed to be in **nM** and "
+            "converted automatically to the selected display unit "
+            "(`nM`: ×1, `µM`: ÷1,000, `pM`: ×1,000)."
         )
-        font = st.sidebar.text_input(
-            label="Figure Font", value=None, placeholder="DejaVu Sans"
+        conc_unit = st.radio(
+            "Display Concentration Unit",
+            options=CONC_UNITS,
+            index=0,
+            horizontal=True,
+            key=f"{key_prefix}_conc_unit",
         )
-        plot_title_size = st.sidebar.number_input(
-            label="Title Size", value=None, placeholder="16"
+        linear_scale = st.checkbox(
+            "Use Linear X-Axis Scale",
+            value=False,
+            key=f"{key_prefix}_linear_scale",
         )
-        xlabel = st.sidebar.text_input(
-            label="X-Axis Label (Default in µM)", placeholder="Input X Label"
+        xscale = "linear" if linear_scale else "log"
+
+        xscale_ticks_input = st.text_input(
+            "X-Axis Boundaries (log10 exponents, optional)",
+            value="",
+            placeholder=XSCALE_PLACEHOLDERS.get(conc_unit, "-2.5, 2.5"),
+            help=(
+                "Two comma-separated log10 exponents (min, max) controlling the fitted "
+                "curve range. Leave blank for unit-aware defaults: "
+                "µM (-2.5, 2.5), nM (0, 5), pM (3, 8)."
+            ),
+            key=f"{key_prefix}_xscale_ticks",
         )
-        ylabel = st.sidebar.text_input(
-            label="Y-Axis Label", placeholder="Input Y Label"
+        xscale_ticks, tick_warning = parse_xscale_ticks(xscale_ticks_input, conc_unit)
+        return conc_unit, xscale, xscale_ticks, tick_warning
+
+    @staticmethod
+    def legend_logic(
+        legend: bool = True,
+        *,
+        key_prefix: str = "curves",
+        default_show: bool = False,
+    ) -> tuple[bool, str]:
+        """Render legend visibility + validated Matplotlib location selectbox."""
+        if not legend:
+            return False, "best"
+
+        show_legend = st.checkbox(
+            "Show Legend",
+            value=default_show,
+            key=f"{key_prefix}_show_legend",
         )
-        axis_label_fontsize = st.sidebar.number_input(
-            label="Axis Fontsize", value=None, placeholder="14"
+        legend_loc = st.selectbox(
+            "Legend Location",
+            options=LEGEND_LOCATIONS,
+            index=0,
+            key=f"{key_prefix}_legend_loc",
         )
-        ymax = st.sidebar.number_input(
-            label="Y-Axis Max", value=None, placeholder="Y Max"
+        return show_legend, legend_loc
+
+    @staticmethod
+    def _hline_vline_inputs(key_prefix: str) -> tuple[float | None, str, float | None, str]:
+        """Render optional horizontal/vertical reference line controls."""
+        hline = st.number_input(
+            "Horizontal Line — Response % (optional)",
+            value=None,
+            step=5.0,
+            placeholder="Leave blank to omit",
+            key=f"{key_prefix}_hline",
         )
-        ymin = st.sidebar.number_input(
-            label="Y-Axis Min", value=None, placeholder="Y Min"
+        hline_color_raw = st.text_input(
+            "Horizontal Line Color",
+            value="gray",
+            placeholder="Color name or hex code",
+            key=f"{key_prefix}_hline_color",
+        )
+        vline = st.number_input(
+            "Vertical Line — Concentration in Display Units (optional)",
+            value=None,
+            step=1.0,
+            placeholder="Leave blank to omit",
+            key=f"{key_prefix}_vline",
+        )
+        vline_color_raw = st.text_input(
+            "Vertical Line Color",
+            value="gray",
+            placeholder="Color name or hex code",
+            key=f"{key_prefix}_vline_color",
         )
 
+        hline_color = hline_color_raw.strip() if hline_color_raw and hline_color_raw.strip() else "gray"
+        vline_color = vline_color_raw.strip() if vline_color_raw and vline_color_raw.strip() else "gray"
         return (
-            label_options,
-            plot_title_size,
-            plot_title,
-            font,
-            axis_label_fontsize,
-            xlabel,
-            ylabel,
-            ymax,
-            ymin,
+            float(hline) if hline is not None else None,
+            hline_color,
+            float(vline) if vline is not None else None,
+            vline_color,
         )
 
-    def line_options(self, line_color_option, line_color, line_width, marker):
-        """
-        Function for line options
-        """
-        if line_color_option:
-            if line_color:
-                line_color = line_color
-            else:
-                line_color = "Black"
-            if line_width:
-                line_width = line_width
-            else:
-                line_width = 1.5
-            if marker:
-                marker = marker
-            else:
-                marker = "o"
+    def _collect_sidebar_options(
+        self,
+        *,
+        fig_type: str,
+        unique_compounds: list[str],
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Render organized sidebar expanders inside a st.form to avoid rerun lag."""
+        slug_map = {
+            "Single Plot": "single",
+            "Multi-Curve Plot": "multi",
+            "Grid Plot": "grid",
+        }
+        slug = slug_map[fig_type]
+        default_titlesize = {"Single Plot": 16, "Multi-Curve Plot": 12, "Grid Plot": 20}[fig_type]
+        default_axis_fontsize = {"Single Plot": 14, "Multi-Curve Plot": 10, "Grid Plot": 14}[fig_type]
+        default_width = 10 if fig_type == "Grid Plot" else 8
+        default_height = 6
 
-            return line_color, line_width, marker
+        form_warnings: list[str] = []
 
-    @staticmethod
-    def xscale_options(self, xoptions):
-        """
-        Function for xscale options
-        """
-        global conc_unit, xscale, xscale_ticks
-        if xoptions is True:
-            conc_unit = st.sidebar.radio("Set units of X Axis", ["µM", "nM", "pM"])
-            xscale = st.sidebar.checkbox(label="X Axis Linear Scale")
-            xscale_ticks_input = st.sidebar.text_input(
-                label="Set X-Axis boundaries (i.e. the exponent)",
-                placeholder="separate number with comma",
-            )
-            if xscale is True:
-                scale = "linear"
-            else:
-                xscale = "log"
-
-            if xscale_ticks_input:
-                # Split the user input into two values
-                xscale_min, xscale_max = xscale_ticks_input.split(",")
-                # Convert the strings to floats
-                xscale_min = float(xscale_min)
-                xscale_max = float(xscale_max)
-                xscale_ticks = (xscale_min, xscale_max)
-            else:
-                xscale_ticks = (-2.5, 2.5)
-
-        return conc_unit, xscale, xscale_ticks
-
-    def hline_vline_logic(self, hline, hline_color, vline, vline_color):
-        """
-        Logic for the hline and vline highlights
-        """
-        hline_highlight = st.sidebar.checkbox(label="Horizontal Line")
-        if hline_highlight is True:
-            hline = st.sidebar.number_input(
-                label="Response Percentage", value=None, placeholder="0"
-            )
-            hline = hline  # Overwrite hline
-            hline_color = st.sidebar.text_input(
-                label="Hline Color (Color Name or Hex Code)",
-                value="gray",
-                placeholder="Color Name or Hex Code",
-            )
-            hline_color = hline_color  # Overwrite color
-        if hline_color == "":
-            hline_color = "gray"
-            # st.write('## :red[I need a hline color bro!]') # for optional laughs
-
-        vline_highlight = st.sidebar.checkbox(label="Vertical Line")
-        if vline_highlight is True:
-            vline = st.sidebar.number_input(
-                label="Concentration (Must Match X-Axis Units)",
-                value=None,
-                placeholder="X-Axis",
-            )
-            vline = vline  # Overwrite hline
-            vline_color = st.sidebar.text_input(
-                label="Vline Color (Color Name or Hex Code)",
-                value="gray",
-                placeholder="Color Name or Hex Code",
-            )
-            vline_color = vline_color  # Overwrite color
-        if vline_color == "":
-            vline_color = "gray"
-            # st.write('## :red[I need a vline color bro!]') # for optional laughs
-
-        return hline, hline_color, vline, vline_color
-
-    def legend_logic(self, legend):
-        """
-        Logic function for determining the legend location.
-        Legend input will be checked with acceptable list from matplotlib.
-        """
-        if legend is True:
-            # Set list of legend options to be checked
-            legend_list = [
-                "best",
-                "upper right",
-                "upper left",
-                "lower left",
-                "lower right",
-                "right",
-                "center left",
-                "center right",
-                "lower center",
-                "upper center",
-                "center",
-            ]
-            st.sidebar.subheader("Legend Options")
-            legend_loc = st.sidebar.text_input(
-                label="Legend Location", placeholder="best", value="best"
-            )
-
-            # Logic to ensure it fits with matplotlib requirements, mapped to legend_list
-            if any(string in legend_loc for string in legend_list):
-                legend_loc = legend_loc
-            else:
-                error = st.write(
-                    "Legend Location can only use the following (input without quotes): ",
-                    legend_list,
+        st.sidebar.header(f"{fig_type} Options")
+        with st.sidebar.form(key=f"curves_form_{slug}"):
+            with st.expander("Labels & Typography", expanded=False):
+                title_input = st.text_input(
+                    "Plot Title",
+                    value="",
+                    placeholder="Optional figure title",
+                    key=f"curves_{slug}_title",
+                )
+                font_family = st.selectbox(
+                    "Figure Font",
+                    options=FONT_FAMILIES,
+                    index=0,
+                    key=f"curves_{slug}_font",
+                )
+                titlesize = st.number_input(
+                    "Title Font Size",
+                    min_value=6,
+                    max_value=48,
+                    value=default_titlesize,
+                    step=1,
+                    key=f"curves_{slug}_titlesize",
+                )
+                xlabel = st.text_input(
+                    "X-Axis Label",
+                    value="",
+                    placeholder="e.g. Concentration (µM)",
+                    key=f"curves_{slug}_xlabel",
+                )
+                ylabel = st.text_input(
+                    "Y-Axis Label",
+                    value="",
+                    placeholder="e.g. % Inhibition",
+                    key=f"curves_{slug}_ylabel",
+                )
+                if fig_type != "Grid Plot":
+                    axis_fontsize: int | None = int(
+                        st.number_input(
+                            "Axis Label Font Size",
+                            min_value=6,
+                            max_value=36,
+                            value=default_axis_fontsize,
+                            step=1,
+                            key=f"curves_{slug}_axis_fontsize",
+                        )
+                    )
+                else:
+                    axis_fontsize = None
+                ymin = st.number_input(
+                    "Y-Axis Min (optional)",
+                    value=None,
+                    step=10.0,
+                    placeholder="Auto",
+                    key=f"curves_{slug}_ymin",
+                )
+                ymax = st.number_input(
+                    "Y-Axis Max (optional)",
+                    value=None,
+                    step=10.0,
+                    placeholder="Auto",
+                    key=f"curves_{slug}_ymax",
                 )
 
-        return legend_loc
-
-    def download_button(self, fig, file_name):
-        # Figure must be converted into a temporary file in memory
-        buf = io.BytesIO()
-        # plt.savefig(buf, format='png', dpi=300)
-        fig.savefig(buf, format="png", dpi=300, bbox_inches="tight")
-        buf.seek(0)
-
-        # Create a download button
-        st.download_button(
-            "Download Figure", data=buf.read(), file_name=file_name, mime="image/png"
-        )
-
-    def plot_program(self, df=None, paste=True):
-        """
-        Code for plotting. there are if/else statements nested within depending on the 3 types of plots
-        """
-
-        # instantiate logic
-        global fig_type
-        logic = Plot_Logic()
-
-        # Logic based on paste or CSV input
-        if paste:
-            # Select columns for calculation
-            drug_query = df
-            col_header = drug_query.columns.to_list()
-
-            # set selection columns
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                drug_name = st.selectbox("Drug Name:", col_header)
-            with col2:
-                compound_conc = st.selectbox("Drug Concentration:", col_header, index=1)
-            with col3:
-                ave_response = st.selectbox(
-                    "Average Response column:", col_header, index=2
+            with st.expander("X-Axis & Units", expanded=True):
+                conc_unit, xscale, xscale_ticks, tick_warning = self.xscale_options(
+                    xoptions=True,
+                    key_prefix=f"curves_{slug}",
                 )
-        else:
-            drug_query = df
-            col_header = drug_query.columns.to_list()
+                if tick_warning:
+                    form_warnings.append(tick_warning)
 
-            # set selection columns
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                drug_name = st.selectbox("Drug Name:", col_header)
-            with col2:
-                compound_conc = st.selectbox("Drug Concentration:", col_header)
-            with col3:
-                ave_response = st.selectbox("Average Response column:", col_header)
+            with st.expander("Line & Layout Style", expanded=False):
+                if fig_type == "Single Plot":
+                    line_color_raw = st.text_input(
+                        "Line Color",
+                        value="black",
+                        placeholder="Color name or hex code",
+                        key=f"curves_{slug}_line_color",
+                    )
+                    line_color: str | list[str] | tuple[str, ...] = (
+                        line_color_raw.strip()
+                        if line_color_raw and line_color_raw.strip()
+                        else "black"
+                    )
+                    line_width = float(
+                        st.number_input(
+                            "Line Width",
+                            min_value=0.1,
+                            max_value=10.0,
+                            value=1.5,
+                            step=0.25,
+                            format="%.2f",
+                            key=f"curves_{slug}_line_width",
+                        )
+                    )
+                    marker: str | list[str] | tuple[str, ...] = st.selectbox(
+                        "Marker Style",
+                        options=MARKER_OPTIONS,
+                        index=0,
+                        key=f"curves_{slug}_marker",
+                    )
+                    column_num = 2
+                elif fig_type == "Multi-Curve Plot":
+                    line_color_raw = st.text_input(
+                        "Line Colors (comma-separated, optional)",
+                        value="",
+                        placeholder="Leave blank for colorblind-safe palette",
+                        key=f"curves_{slug}_line_color",
+                    )
+                    line_color = parse_csv_tokens(line_color_raw, CBPALETTE)
+                    line_width = float(
+                        st.number_input(
+                            "Line Width",
+                            min_value=0.1,
+                            max_value=10.0,
+                            value=1.5,
+                            step=0.25,
+                            format="%.2f",
+                            key=f"curves_{slug}_line_width",
+                        )
+                    )
+                    marker_raw = st.text_input(
+                        "Marker Styles (comma-separated, optional)",
+                        value="",
+                        placeholder="Leave blank for default markers (o, ^, s, D...)",
+                        key=f"curves_{slug}_marker",
+                    )
+                    marker = parse_csv_tokens(marker_raw, CBMARKERS)
+                    column_num = 2
+                else:
+                    line_color_raw = st.text_input(
+                        "Line Colors (comma-separated, optional)",
+                        value="",
+                        placeholder="Leave blank for colorblind-safe palette",
+                        key=f"curves_{slug}_line_color",
+                    )
+                    line_color = parse_csv_tokens(line_color_raw, CBPALETTE)
+                    line_width = float(
+                        st.number_input(
+                            "Line Width",
+                            min_value=0.1,
+                            max_value=10.0,
+                            value=1.5,
+                            step=0.25,
+                            format="%.2f",
+                            key=f"curves_{slug}_line_width",
+                        )
+                    )
+                    marker = "o"
+                    column_num = int(
+                        st.slider(
+                            "Grid Columns",
+                            min_value=1,
+                            max_value=4,
+                            value=2,
+                            step=1,
+                            key=f"curves_{slug}_column_num",
+                        )
+                    )
 
-        # Set conditions before calculations
-        conditions = {drug_name, compound_conc, ave_response}
+            if fig_type != "Grid Plot":
+                with st.expander("Legend", expanded=False):
+                    show_legend, legend_loc = self.legend_logic(
+                        legend=True,
+                        key_prefix=f"curves_{slug}",
+                        default_show=(fig_type == "Multi-Curve Plot"),
+                    )
+            else:
+                show_legend, legend_loc = False, "best"
 
-        if len(conditions) != 3:
-            st.write("### :red[Select Drug, Concentration, and Response Columns!]")
-        else:
-            st.write("## Selected Columns")
+            with st.expander("Highlights & Reference Lines", expanded=False):
+                box = False
+                box_target: str | None = None
+                conc_target: float | None = None
 
-            # Ensure columns are float
-            drug_query[compound_conc] = drug_query[compound_conc].astype(float)
-            drug_query[ave_response] = drug_query[ave_response].astype(float)
+                if fig_type == "Single Plot":
+                    box = st.checkbox(
+                        "Enable IC Box Highlight",
+                        value=False,
+                        key=f"curves_{slug}_box",
+                    )
+                    box_color_raw = st.text_input(
+                        "Box Color",
+                        value="gray",
+                        placeholder="Color name or hex code",
+                        key=f"curves_{slug}_box_color",
+                    )
+                    box_intercept = st.number_input(
+                        "Box Response Percentage (%)",
+                        value=50.0,
+                        step=5.0,
+                        key=f"curves_{slug}_box_intercept",
+                    )
+                    conc_target_input = st.number_input(
+                        "Specific Concentration Override (optional, in display units)",
+                        value=None,
+                        step=1.0,
+                        placeholder="Leave blank to use Response %",
+                        help="Overrides Response % for box highlight; must match X-axis display units.",
+                        key=f"curves_{slug}_conc_target",
+                    )
+                    conc_target = float(conc_target_input) if conc_target_input is not None else None
+                elif fig_type == "Multi-Curve Plot":
+                    box_enabled = st.checkbox(
+                        "Highlight Compound IC Box",
+                        value=False,
+                        key=f"curves_{slug}_box_enabled",
+                    )
+                    target_key = f"curves_{slug}_box_target"
+                    if target_key in st.session_state and st.session_state[target_key] not in unique_compounds:
+                        del st.session_state[target_key]
+                    selected_box_target = st.selectbox(
+                        "Compound to Highlight",
+                        options=unique_compounds,
+                        index=0,
+                        key=target_key,
+                    )
+                    box_target = selected_box_target if box_enabled else None
+                    box_color_raw = st.text_input(
+                        "Box Color",
+                        value="gray",
+                        placeholder="Color name or hex code",
+                        key=f"curves_{slug}_box_color",
+                    )
+                    box_intercept = st.number_input(
+                        "Box Response Percentage (%)",
+                        value=50.0,
+                        step=5.0,
+                        key=f"curves_{slug}_box_intercept",
+                    )
+                else:
+                    box = st.checkbox(
+                        "Enable IC Box Highlight on All Subplots",
+                        value=False,
+                        key=f"curves_{slug}_box",
+                    )
+                    box_color_raw = st.text_input(
+                        "Box Color",
+                        value="gray",
+                        placeholder="Color name or hex code",
+                        key=f"curves_{slug}_box_color",
+                    )
+                    box_intercept = st.number_input(
+                        "Box Response Percentage (%)",
+                        value=50.0,
+                        step=5.0,
+                        key=f"curves_{slug}_box_intercept",
+                    )
 
-            df_calc = drug_query.filter(
-                items=(drug_name, compound_conc, ave_response), axis=1
+                box_color = box_color_raw.strip() if box_color_raw and box_color_raw.strip() else "gray"
+                hline, hline_color, vline, vline_color = self._hline_vline_inputs(f"curves_{slug}")
+
+            with st.expander("Figure Size & Export", expanded=False):
+                fig_width = st.slider(
+                    "Figure Width (inches)",
+                    min_value=2,
+                    max_value=20,
+                    value=default_width,
+                    step=1,
+                    key=f"curves_{slug}_width",
+                )
+                fig_height = st.slider(
+                    "Figure Height (inches)",
+                    min_value=2,
+                    max_value=20,
+                    value=default_height,
+                    step=1,
+                    key=f"curves_{slug}_height",
+                )
+                dpi = int(
+                    st.selectbox(
+                        "PNG Export DPI",
+                        options=DPI_OPTIONS,
+                        index=1,
+                        key=f"curves_{slug}_dpi",
+                    )
+                )
+
+            st.form_submit_button(
+                "Apply Plot Settings",
+                type="primary",
+                width="stretch",
             )
 
-        st.write("**Selected Columns Check**")
-        df_calc = drug_query.filter(
-            items=(drug_name, compound_conc, ave_response), axis=1
+        label_opts, label_warning = self.label_plot_options(
+            title=title_input,
+            titlesize=titlesize,
+            font_family=font_family,
+            xlabel=xlabel,
+            ylabel=ylabel,
+            axis_fontsize=axis_fontsize,
+            ymax=ymax,
+            ymin=ymin,
+            default_titlesize=default_titlesize,
+            default_axis_fontsize=default_axis_fontsize,
         )
-        st.data_editor(df_calc, num_rows="dynamic")
+        if label_warning:
+            form_warnings.append(label_warning)
 
-        plot_data = PlotCurve(data=drug_query, name_col=drug_name, concentration_col=compound_conc,
-                              response_col=ave_response)
+        options: dict[str, Any] = {
+            **label_opts,
+            "conc_unit": conc_unit,
+            "xscale": xscale,
+            "xscale_ticks": xscale_ticks,
+            "line_color": line_color,
+            "line_width": line_width,
+            "marker": marker,
+            "legend": show_legend,
+            "legend_loc": legend_loc,
+            "box": box,
+            "box_target": box_target,
+            "box_color": box_color,
+            "box_intercept": float(box_intercept) if box_intercept is not None else 50.0,
+            "conc_target": conc_target,
+            "hline": hline,
+            "hline_color": hline_color,
+            "vline": vline,
+            "vline_color": vline_color,
+            "column_num": column_num,
+            "figsize": (float(fig_width), float(fig_height)),
+            "dpi": dpi,
+        }
+        return options, form_warnings
 
-        if len(conditions) != 3:
-            pass
-        else:
-            # figure type
-            st.write("### :rainbow[Select Figure Type]")
-            fig_type = st.radio(
-                "label will be collapsed",
-                ["Single Plot", "Multi-Curve Plot", "Grid Plot"],
-                captions=[
-                    "Your Classic Vanilla Dose-Response Plot",
-                    "One Plot, All Curves",
-                    "Multiple Plots, But All Tidy",
-                ],
-                label_visibility="collapsed",
+    def plot_program(self, df: pd.DataFrame | None = None, paste: bool = False) -> None:
+        """Render column selection, figure-type controls, curve plot, and PNG download."""
+        source_df = df if df is not None else self.df
+        if source_df is None or source_df.empty:
+            st.warning("No data available to plot.")
+            return
+
+        if len(source_df.columns) < 3:
+            st.warning(
+                "At least 3 columns (Compound Name, Concentration, and Response) "
+                "are required to generate dose-response curves."
+            )
+            return
+
+        col_header = [str(c) for c in source_df.columns.tolist()]
+        saved_cols = st.session_state.get("ic50_cols")
+        name_idx, conc_idx, resp_idx = infer_default_ic50_columns(col_header, saved_cols)
+
+        for widget_key in ("curves_name_col", "curves_conc_col", "curves_resp_col"):
+            if widget_key in st.session_state and st.session_state[widget_key] not in col_header:
+                del st.session_state[widget_key]
+
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            name_col = st.selectbox(
+                "Compound / Drug Name",
+                options=col_header,
+                index=name_idx,
+                key="curves_name_col",
+            )
+        with col2:
+            conc_col = st.selectbox(
+                "Concentration (input assumed nM)",
+                options=col_header,
+                index=conc_idx,
+                key="curves_conc_col",
+            )
+        with col3:
+            resp_col = st.selectbox(
+                "Response Column",
+                options=col_header,
+                index=resp_idx,
+                key="curves_resp_col",
             )
 
-        # Drug name conditions if figure type is Single PLot
+        if len({name_col, conc_col, resp_col}) != 3:
+            st.warning(
+                "Please select three distinct columns for Compound Name, "
+                "Concentration, and Response."
+            )
+            return
+
+        st.session_state["ic50_cols"] = {
+            "name": name_col,
+            "conc": conc_col,
+            "resp": resp_col,
+        }
+
+        prepared_df, dropped_rows = prepare_curve_dataframe(
+            source_df,
+            name_col=name_col,
+            conc_col=conc_col,
+            resp_col=resp_col,
+        )
+        if dropped_rows > 0:
+            st.warning(
+                f"Dropped {dropped_rows} row(s) with missing or non-numeric "
+                "concentration/response values."
+            )
+        if prepared_df.empty:
+            st.error(
+                "No valid numeric rows remain after cleaning. "
+                "Verify that the Concentration and Response columns contain numeric values."
+            )
+            return
+
+        with st.expander("Selected Columns Preview", expanded=False):
+            st.dataframe(prepared_df, width="stretch")
+
+        unique_compounds = prepared_df[name_col].drop_duplicates().tolist()
+        if not unique_compounds:
+            st.error("No valid compound names found in the selected name column.")
+            return
+
+        st.subheader("Select Figure Type")
+        fig_type = st.radio(
+            "Select Figure Type",
+            options=PLOT_TYPES,
+            captions=PLOT_CAPTIONS,
+            horizontal=True,
+            label_visibility="collapsed",
+            key="curves_fig_type",
+        )
+
+        query_drug: str | None = None
         if fig_type == "Single Plot":
-            # Confirm DataFrame only contains 1 drug
-            if len(df_calc[drug_name].unique()) == 1:
-                name = df_calc[drug_name].unique()
-                drug_name = ", ".join(map(str, name))
-                st.markdown("**Only 1 Drug in table:**")
-                st.write("Looking at: ", drug_name)
+            if len(unique_compounds) == 1:
+                query_drug = unique_compounds[0]
+                st.caption(f"Plotting single compound: **{query_drug}**")
             else:
-                st.markdown("## 🚨Multiple Drugs Detected in Table!🚨")
-                st.markdown(
-                    "Input target drug name or try the **Multi-Curve Plot** or the **Grid Plot**"
+                st.info(
+                    f"Detected {len(unique_compounds)} compounds. Choose a target compound "
+                    "below, or switch to **Multi-Curve Plot** or **Grid Plot**."
                 )
-
-                # constrain text_input into column to match figure
-                (
-                    col1,
-                    col2,
-                ) = st.columns(2)
-                with col1:
-                    drug_name = st.text_input(
-                        label="Input Target Drug Name", placeholder="Input Drug Name"
-                    )
-                with col2:
-                    st.header("")
-
-            # Add plotting options to the sidebar
-            st.sidebar.header(":green[Single Plot Options:]")
-
-            # Label Options
-            label_options = st.sidebar.checkbox(label="Labels")
-
-            if label_options is True:
-                # call in label options
-                (
-                    label_options,
-                    plot_title_size,
-                    plot_title,
-                    font,
-                    axis_label_fontsize,
-                    xlabel,
-                    ylabel,
-                    ymax,
-                    ymin,
-                ) = logic.label_options_true(label_options=label_options)
-
-                # logic based on plot options above
-                logic.label_plot_options(
-                    label_options,
-                    plot_title_size,
-                    plot_title,
-                    font,
-                    axis_label_fontsize,
-                    xlabel,
-                    ylabel,
-                    ymax,
-                    ymin,
+                query_key = "curves_single_query"
+                if query_key in st.session_state and st.session_state[query_key] not in unique_compounds:
+                    del st.session_state[query_key]
+                query_drug = st.selectbox(
+                    "Target Compound",
+                    options=unique_compounds,
+                    index=0,
+                    key=query_key,
                 )
-            else:
-                plot_title = None
-                plot_title_size = 16
-                axis_label_fontsize = 14
-                xlabel = ""
-                ylabel = ""
-                ymax = None
-                ymin = None
-
-            # Set line color options if checked
-            line_color_option = st.sidebar.checkbox(label="Line Options")
-            if line_color_option is True:
-                line_color = st.sidebar.text_input(
-                    label="Line Color", placeholder="Color Name or Hex Code"
-                )
-                line_width = st.sidebar.text_input(
-                    label="Line Width", placeholder="1.5"
-                )
-                marker = st.sidebar.text_input(
-                    label="Marker Style", placeholder="matplotlib styles"
-                )
-
-                # logic based on line_color_options above
-                line_color, line_width, marker = self.line_options(
-                    line_color_option, line_color, line_width, marker
-                )
-            else:
-                line_color = "Black"
-                line_width = 1.5
-                marker = "o"
-
-            # Legend settings
-            legend = st.sidebar.checkbox(label="Legend")
-            if legend is True:
-                legend_loc = self.legend_logic(legend)
-            else:
-                legend_loc = "best"
-
-            # xscale settings
-            xoptions = st.sidebar.checkbox(label="X Axis Options")
-            if xoptions is True:
-                conc_unit, xscale, xscale_ticks = self.xscale_options(xoptions)
-            else:
-                conc_unit = "µM"
-                xscale = "log"
-                xscale_ticks = (-2.5, 2.5)
-
-            # Box settings
-            highlight_options = st.sidebar.checkbox(label="Highlight IC Value")
-            if highlight_options is True:
-                box_highlight = st.sidebar.checkbox(label="Box Highlight")
-
-                # Set variables that will be changed by box setting logic
-                box = False
-                box_color = "gray"
-                box_intercept = 50
-                x_concentration = None
-                hline = None
-                hline_color = "gray"
-                vline = None
-                vline_color = "gray"
-
-                if box_highlight is True:
-                    # Add logic for checked box_highlight
-                    box = True
-                    # Logic for box color
-                    box_color = st.sidebar.text_input(
-                        label="Box Color", placeholder="Color Name or Hex Code"
-                    )
-                    if box_color == "":
-                        box_color = "gray"
-                    else:
-                        box_color = box_color
-                    # Logic for box intercept
-                    box_intercept = st.sidebar.number_input(
-                        label="Response Percentage", value=50, placeholder="50"
-                    )
-                    if box_intercept:
-                        box_intercept = box_intercept
-                    # Logic for specific concentration
-                    x_concentration = st.sidebar.number_input(
-                        label="Optional: Highlight By Specific Concentration (will override "
-                              "Y-Axis, input must match x-axis units)",
-                        value=None,
-                        placeholder=None,
-                    )
-                    if x_concentration:
-                        x_concentration = x_concentration
-                else:
-                    box = False
-
-                # Logic for hline and vline
-                hline, hline_color, vline, vline_color = self.hline_vline_logic(
-                    hline, hline_color, vline, vline_color
-                )
-            else:
-                # Set variables that will be changed by logic
-                box = False
-                box_color = "gray"
-                box_intercept = 50
-                x_concentration = None
-                hline = None
-                hline_color = "gray"
-                vline = None
-                vline_color = "gray"
-
-            fig_width = st.sidebar.slider(
-                label="Figure Width:", min_value=1, max_value=50, value=6
-            )
-            fig_height = st.sidebar.slider(
-                label="Figure Height:", min_value=1, max_value=50, value=4
-            )
-
-            # py50 plot function
-            figure = plot_data.curve_plot(
-                concentration_col=compound_conc,
-                response_col=ave_response,
-                plot_title=plot_title,
-                plot_title_size=plot_title_size,
-                drug_name=drug_name,
-                xlabel=xlabel,
-                ylabel=ylabel,
-                ymax=ymax,
-                ymin=ymin,
-                axis_fontsize=axis_label_fontsize,
-                legend=legend,
-                legend_loc=legend_loc,
-                xscale=xscale,
-                conc_unit=conc_unit,
-                xscale_ticks=xscale_ticks,
-                line_color=line_color,
-                line_width=line_width,
-                marker=marker,
-                box=box,
-                box_color=box_color,
-                box_intercept=box_intercept,
-                conc_target=x_concentration,
-                hline=hline,
-                hline_color=hline_color,
-                vline=vline,
-                vline_color=vline_color,
-                figsize=(fig_width, fig_height),
-                verbose=True,
-            )
-            # Display figure
-            # To reduce the size of the generated figure from stretching the width of the screen due to page layout set to
-            # wide, a column is inserted to 'constrain' the image.
-            (
-                col1,
-                col2,
-            ) = st.columns(2)
-            with col1:
-                if conc_unit == "nM":
-                    st.markdown("Plot scale will be in nM")
-                elif conc_unit == "pM":
-                    st.markdown("Plot scale will be in pM")
-                else:
-                    st.markdown("Plot scale will be in µM")
-                st.pyplot(figure)
-            with col2:
-                st.header("")
-
-            # Add download button
-            self.download_button(fig=figure, file_name="single_curve.png")
-
         elif fig_type == "Multi-Curve Plot":
-            # Confirm DataFrame only contains multiple drugs
-            if len(df_calc[drug_name].unique()) > 1:
-                name = df_calc[drug_name].unique()
-                name = ", ".join(map(str, name))
-                st.markdown("### Multiple Drugs Detected in File:")
-                st.write("Looking at: ", name)
-                # st.write('**Note** Input drugs are converted into µM by default')  # todo warning message double check
-            elif len(df_calc[drug_name].unique()) <= 1:
-                st.markdown("### 🚨Only 1 Drug Detected in File!!!!🚨")
-            else:
-                st.write("Is the input file correct?")
-
-            # Add plotting options to the sidebar
-            st.sidebar.header(":green[Multi-Curve Plot Options:]")
-
-            # Label Options
-            label_options = st.sidebar.checkbox(label="Labels")
-            plot_logic = Plot_Logic()
-            if label_options is True:
-                # call in label options
-                (
-                    label_options,
-                    plot_title_size,
-                    plot_title,
-                    font,
-                    axis_label_fontsize,
-                    xlabel,
-                    ylabel,
-                    ymax,
-                    ymin,
-                ) = plot_logic.label_options_true(label_options=label_options)
-
-                # logic based on plot options above
-                plot_logic.label_plot_options(
-                    label_options,
-                    plot_title_size,
-                    plot_title,
-                    font,
-                    axis_label_fontsize,
-                    xlabel,
-                    ylabel,
-                    ymax,
-                    ymin,
+            if len(unique_compounds) == 1:
+                st.info(
+                    f"Only 1 compound (**{unique_compounds[0]}**) detected. "
+                    "You can still view it here or switch to **Single Plot**."
                 )
             else:
-                plot_title = None
-                plot_title_size = 16
-                axis_label_fontsize = 14
-                xlabel = ""
-                ylabel = ""
-                ymax = None
-                ymin = None
-
-            # Set line color options if checked
-            line_color_option = st.sidebar.checkbox(label="Line Options")
-            if line_color_option is True:
-                line_color = st.sidebar.text_input(
-                    label="Line Color (separate by comma)",
-                    placeholder="Color Name or Hex Code",
+                st.caption(
+                    f"Plotting {len(unique_compounds)} compounds: "
+                    f"{', '.join(unique_compounds)}"
                 )
-                line_width = st.sidebar.text_input(
-                    label="Line Width", placeholder="1.5"
-                )
-                marker = st.sidebar.text_input(
-                    label="Marker Style (separate by comma)",
-                    placeholder="matplotlib styles",
-                )
-                if line_color:
-                    line_color = line_color
-                    line_color = [
-                        word.strip() for word in line_color.split(",")
-                    ]  # Convert string of words into list
-                else:
-                    line_color = CBPALETTE
-                if line_width:
-                    line_width = line_width
-                else:
-                    line_width = 1.5
-                if marker:
-                    marker = marker
-                    marker = [word.strip() for word in marker.split(",")]
-                else:
-                    marker = CBMARKERS
-            else:
-                line_color = CBPALETTE
-                line_width = 1.5
-                marker = CBMARKERS
-
-            # Legend Settings
-            legend = st.sidebar.checkbox(label="Legend")
-            if legend is True:
-                legend_loc = self.legend_logic(legend)
-            else:
-                legend_loc = "best"
-
-            # xscale settings
-            xoptions = st.sidebar.checkbox(label="X Axis Options")
-            if xoptions is True:
-                conc_unit = st.sidebar.radio("Set units of X Axis", ["µM", "nM", "pM"])
-                xscale = st.sidebar.checkbox(label="X Axis Linear Scale")
-                xscale_ticks_input = st.sidebar.text_input(
-                    label="Set X-Axis boundaries",
-                    placeholder="separate number with comma",
-                )
-                if xscale is True:
-                    xscale = "linear"
-                else:
-                    xscale = "log"
-                if xscale_ticks_input:
-                    # Split the user input into two values
-                    xscale_min, xscale_max = xscale_ticks_input.split(",")
-                    # Convert the strings to floats
-                    xscale_min = float(xscale_min)
-                    xscale_max = float(xscale_max)
-                    xscale_ticks = (xscale_min, xscale_max)
-                else:
-                    xscale_ticks = (-2.5, 2.5)
-            else:
-                conc_unit = "µM"
-                xscale = "log"
-                xscale_ticks = (-2.5, 2.5)
-
-            # Set variables that will be changed by box setting logic below
-            box = False
-            box_color = "gray"
-            box_intercept = 50
-            x_concentration = None
-            hline = None
-            hline_color = "gray"
-            vline = None
-            vline_color = "gray"
-
-            # Box settings
-            highlight_options = st.sidebar.checkbox(label="Highlight IC Value")
-            if highlight_options is True:
-                box_target = st.sidebar.text_input(
-                    label="Drug Target to Highlight", placeholder="Drug Name"
-                )
-                box_color = st.sidebar.text_input(
-                    label="Box Color", placeholder="Color Name or Hex Code"
-                )
-                box_intercept = st.sidebar.number_input(
-                    label="Response Percentage", value=None, placeholder="50"
-                )
-
-                if box_target:
-                    box_target = box_target
-                else:
-                    box_target = None
-                if box_color:
-                    box_color = box_color
-                else:
-                    box_color = "gray"
-                if box_intercept:
-                    box_intercept = box_intercept
-                else:
-                    box_intercept = 50
-
-                # Logic for hline and vline
-                hline, hline_color, vline, vline_color = self.hline_vline_logic(
-                    hline, hline_color, vline, vline_color
-                )
-            else:
-                box_target = False
-                box_color = "gray"
-                box_intercept = 50
-
-            fig_width = st.sidebar.slider(
-                label="Figure Width:", min_value=1, max_value=50, value=6
-            )
-            fig_height = st.sidebar.slider(
-                label="Figure Height:", min_value=1, max_value=50, value=4
-            )
-
-            figure = plot_data.multi_curve_plot(
-                concentration_col=compound_conc,
-                response_col=ave_response,
-                name_col=drug_name,
-                plot_title=plot_title,
-                plot_title_size=plot_title_size,
-                xlabel=xlabel,
-                ylabel=ylabel,
-                xscale=xscale,
-                conc_unit=conc_unit,
-                xscale_ticks=xscale_ticks,
-                ymax=ymax,
-                ymin=ymin,
-                axis_fontsize=axis_label_fontsize,
-                line_color=line_color,
-                marker=marker,
-                line_width=line_width,
-                legend=legend,
-                legend_loc=legend_loc,
-                box_target=box_target,
-                box_color=box_color,
-                box_intercept=box_intercept,
-                hline=hline,
-                hline_color=hline_color,
-                vline=vline,
-                vline_color=vline_color,
-                figsize=(fig_width, fig_height),
-            )
-
-            # Display figure
-            (
-                col1,
-                col2,
-            ) = st.columns(2)
-            with col1:
-                if conc_unit == "nM":
-                    st.markdown("Plot scale will be in nM")
-                elif conc_unit == "pM":
-                    st.markdown("Plot scale will be in pM")
-                else:
-                    st.markdown("Plot scale will be in µM")
-                st.pyplot(figure)
-            with col2:
-                st.header("")
-
-            # Add download button
-            self.download_button(fig=figure, file_name="multi_curve.png")
-
-        # Grid options
-        elif fig_type == "Grid Plot":
-            # instantiate logic
-            plot_logic = Plot_Logic()
-
-            # Confirm DataFrame only contains multiple drugs
-            if len(df_calc[drug_name].unique()) > 1:
-                name = df_calc[drug_name].unique()
-                name = ", ".join(map(str, name))
-                st.markdown("### Multiple Drugs Detected in File:")
-                st.write("Looking at: ", name)
-            elif len(df_calc[drug_name].unique()) % 2 != 0:
-                st.markdown("### 🚨Odd Number of Drugs!!!!🚨")
-            else:
-                st.write("Is the input file correct?")
-
-            # Add plotting options to the sidebar
-            st.sidebar.header(":green[Grid Plot Options:]")
-
-            # Label Options
-            label_options = st.sidebar.checkbox(label="Labels")
-            if label_options is True:
-                # call in label options
-                (
-                    label_options,
-                    plot_title_size,
-                    plot_title,
-                    font,
-                    axis_label_fontsize,
-                    xlabel,
-                    ylabel,
-                    ymax,
-                    ymin,
-                ) = Plot_Logic.label_options_true(label_options=label_options)
-
-                # logic based on plot options above
-                plot_logic.label_plot_options(
-                    label_options,
-                    plot_title_size,
-                    plot_title,
-                    font,
-                    axis_label_fontsize,
-                    xlabel,
-                    ylabel,
-                    ymax,
-                    ymin,
-                )
-            else:
-                plot_title = None
-                plot_title_size = 16
-                axis_label_fontsize = 14
-                xlabel = ""
-                ylabel = ""
-                ymax = None
-                ymin = None
-
-            # Set line color options if checked
-            line_color_option = st.sidebar.checkbox(label="Line Options")
-            if line_color_option is True:
-                line_color = st.sidebar.text_input(
-                    label="Line Color (separate by comma)",
-                    placeholder="Color Name or Hex Code",
-                )
-                line_width = st.sidebar.text_input(
-                    label="Line Width", placeholder="1.5"
-                )
-                marker = st.sidebar.text_input(
-                    label="Marker Style (separate by comma)",
-                    placeholder="matplotlib styles",
-                )
-                if line_color:
-                    line_color = line_color
-                    line_color = [
-                        word.strip() for word in line_color.split(",")
-                    ]  # Convert string of words into list
-                else:
-                    line_color = CBPALETTE
-                if line_width:
-                    line_width = line_width
-                else:
-                    line_width = 1.5
-                if marker:
-                    marker = marker
-                    marker = [word.strip() for word in marker.split(",")]
-                else:
-                    marker = CBMARKERS
-            else:
-                line_color = CBPALETTE
-                line_width = 1.5
-                marker = CBMARKERS
-
-            # xscale settings
-            xoptions = st.sidebar.checkbox(label="X Axis Options")
-            if xoptions is True:
-                conc_unit = st.sidebar.radio("Set units of X Axis", ["µM", "nM", "pM"])
-                xscale = st.sidebar.checkbox(label="X Axis Linear Scale")
-                xscale_ticks_input = st.sidebar.text_input(
-                    label="Set X-Axis boundaries",
-                    placeholder="separate number with comma",
-                )
-                if xscale is True:
-                    xscale = "linear"
-                else:
-                    xscale = "log"
-                if xscale_ticks_input:
-                    # Split the user input into two values
-                    xscale_min, xscale_max = xscale_ticks_input.split(",")
-                    # Convert the strings to floats
-                    xscale_min = float(xscale_min)
-                    xscale_max = float(xscale_max)
-                    xscale_ticks = (xscale_min, xscale_max)
-                else:
-                    xscale_ticks = (-2.5, 2.5)
-            else:
-                conc_unit = "µM"
-                xscale = "log"
-                xscale_ticks = (-2.5, 2.5)
-
-            # Set variables that will be changed by logic
-            box_highlight = False
-            box = False
-            box_color = "gray"
-            box_intercept = 50
-            x_concentration = None
-            hline = None
-            hline_color = "gray"
-            vline = None
-            vline_color = "gray"
-
-            # Box settings
-            highlight_options = st.sidebar.checkbox(label="Highlight IC Value")
-            if highlight_options is True:
-                box_highlight = st.sidebar.checkbox(label="Box Highlight")
-
-                if box_highlight is True:
-                    # Add logic for checked box_highlight
-                    box = True
-                    # Logic for box color
-                    box_color = st.sidebar.text_input(
-                        label="Box Color", placeholder="Color Name or Hex Code"
-                    )
-                    if box_color == "":
-                        box_color = "gray"
-                    else:
-                        box_color = box_color
-                    # Logic for box intercept
-                    box_intercept = st.sidebar.number_input(
-                        label="Response Percentage", value=50, placeholder="50"
-                    )
-                    if box_intercept:
-                        box_intercept = box_intercept
-                    # Logic for specific concentration
-                    x_concentration = st.sidebar.number_input(
-                        label="Optional: Highlight By Specific Concentration (will override "
-                              "Y-Axis, input must match x-axis units)",
-                        value=None,
-                        placeholder=None,
-                    )
-                    if x_concentration:
-                        x_concentration = x_concentration
-                else:
-                    box = False
-
-                    # Logic for hline and vline
-                hline, hline_color, vline, vline_color = self.hline_vline_logic(
-                    hline, hline_color, vline, vline_color
-                )
-            else:
-                box = False
-                box_color = "gray"
-                box_intercept = 50
-                x_concentration = None
-                hline = None
-                hline_color = "gray"
-                vline = None
-                vline_color = "gray"
-
-            fig_width = st.sidebar.slider(
-                label="Figure Width:", min_value=1, max_value=50, value=8
-            )
-            fig_height = st.sidebar.slider(
-                label="Figure Height:", min_value=1, max_value=50, value=4
-            )
-
-            figure = plot_data.grid_curve_plot(
-                concentration_col=compound_conc,
-                response_col=ave_response,
-                name_col=drug_name,
-                plot_title=plot_title,
-                plot_title_size=plot_title_size,
-                xlabel=xlabel,
-                ylabel=ylabel,
-                xscale=xscale,
-                conc_unit=conc_unit,
-                xscale_ticks=xscale_ticks,
-                ymax=ymax,
-                ymin=ymin,
-                line_color=line_color,
-                line_width=line_width,
-                box=box_highlight,
-                box_color=box_color,
-                box_intercept=box_intercept,
-                hline=hline,
-                hline_color=hline_color,
-                vline=vline,
-                vline_color=vline_color,
-                figsize=(fig_width, fig_height),
-                verbose=True,
-            )
-            # Display figure
-            (
-                col1,
-                col2,
-            ) = st.columns(2)
-            with col1:
-                if conc_unit == "nM":
-                    st.markdown("Plot scale will be in nM")
-                elif conc_unit == "pM":
-                    st.markdown("Plot scale will be in pM")
-                else:
-                    st.markdown("Plot scale will be in µM")
-                st.pyplot(figure)
-            with col2:
-                st.header("")
-
-            # Add download button
-            self.download_button(fig=figure, file_name="grid_curve.png")
         else:
-            st.write(
-                "## :red[**Something is wrong with the app! It is the end of days!!!!**]"
+            if len(unique_compounds) == 1:
+                st.info(
+                    f"Only 1 compound (**{unique_compounds[0]}**) detected. "
+                    "Grid Plot works best with multiple compounds."
+                )
+            else:
+                st.caption(
+                    f"Plotting {len(unique_compounds)} compounds in a grid: "
+                    f"{', '.join(unique_compounds)}"
+                )
+
+        options, form_warnings = self._collect_sidebar_options(
+            fig_type=fig_type,
+            unique_compounds=unique_compounds,
+        )
+        for msg in form_warnings:
+            st.warning(msg)
+
+        file_name_map = {
+            "Single Plot": "single_curve.png",
+            "Multi-Curve Plot": "multi_curve.png",
+            "Grid Plot": "grid_curve.png",
+        }
+        file_name = file_name_map[fig_type]
+        dpi = int(options.pop("dpi"))
+
+        st.caption(
+            f"X-axis display unit: **{options['conc_unit']}** "
+            "(py50 assumes input concentrations are in **nM** and converts them automatically)."
+        )
+
+        before_fignums = set(plt.get_fignums())
+        fig: plt.Figure | None = None
+        png_bytes: bytes | None = None
+        user_warnings: list[str] = []
+
+        try:
+            with st.spinner("Fitting 4PL curve and generating figure..."):
+                fig, user_warnings = build_curve_figure(
+                    prepared_df,
+                    fig_type=fig_type,
+                    name_col=name_col,
+                    conc_col=conc_col,
+                    resp_col=resp_col,
+                    query=query_drug,
+                    **options,
+                )
+            st.pyplot(fig, width="stretch")
+            png_bytes = fig_to_png_bytes(fig, dpi=dpi)
+        except Exception as exc:
+            st.error(
+                f"Could not generate {fig_type.lower()}: {exc}. "
+                "Check your selected columns, numeric data, and styling options."
+            )
+            return
+        finally:
+            if fig is not None:
+                plt.close(fig)
+            for num in set(plt.get_fignums()) - before_fignums:
+                plt.close(num)
+
+        for warn_msg in user_warnings:
+            st.info(warn_msg)
+
+        if png_bytes is not None:
+            download_png_button(
+                png_bytes,
+                file_name=file_name,
+                label="Download Figure (PNG)",
+                key=f"curves_download_{fig_type.lower().replace(' ', '_').replace('-', '_')}",
             )

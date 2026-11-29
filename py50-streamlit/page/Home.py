@@ -1,38 +1,43 @@
-import os
+"""Home page for the py50-streamlit application."""
+
+from __future__ import annotations
+
 import streamlit as st
 
-# Resolve image path relative to main script
-main_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-img_path = os.path.join(main_dir, "img")
+from page.functions.common import IMG_DIR, get_py50_version, inject_page_css
 
-# Adjust hyperlink colorscheme
-links = """<style>
-a:link , a:visited{
-    color: 3081D0;
-    background-color: transparent;
-}
+inject_page_css()
 
-a:hover,  a:active {
-    color: forestgreen;
-    background-color: transparent;
-}
-"""
-st.markdown(links, unsafe_allow_html=True)
+banner_path = IMG_DIR / "py50_full.png"
+if banner_path.exists():
+    st.image(str(banner_path), width="content")
 
-# Place logo image at top of page
-st.image(os.path.join(img_path, "py50_full.png"), width=800)
-st.write('# Welcome to py50!')
+st.markdown("# Welcome to py50!")
+st.caption(f"Powered by py50 v{get_py50_version()}")
 
-github = 'https://github.com/tlint101/py50'
-documentation = 'https://py50.readthedocs.io/en/latest/?badge=latest'
-zenodo = 'https://zenodo.org/records/10183941'
+github_url = "https://github.com/tlint101/py50"
+docs_url = "https://py50.readthedocs.io/en/latest/?badge=latest"
+zenodo_url = "https://zenodo.org/records/10183941"
 
 st.markdown(
     """
-    py50 is a program to calculate IC50 values and to generate dose-response curves. The program utilizes the Four 
-    parameter logistic (4PL) regression model. 
+py50 is a program to calculate IC50 values, generate dose-response curves, and perform
+statistical analysis with publication-ready figures. Dose-response fitting utilizes the
+Four-Parameter Logistic (4PL) regression model.
+"""
+)
 
-    """)
-st.markdown('Further information for py50 can be found on the GitHub repository [here](%s).' % github)
-st.markdown('Documentation can be found [here](%s).' % documentation)
-st.markdown('If you are interested in citing py50, you are welcome to use the zenodo link [here](%s).' % zenodo)
+st.markdown(
+    """
+### Available Tools
+- **IC50 Calculator** — Calculate relative and absolute IC50 values from sample datasets, uploaded CSVs, or pasted tables, convert to pIC50, and export CSV results.
+- **Plot Curves** — Generate customizable single-compound, multi-compound, and grid dose-response curves with high-DPI PNG export.
+- **Statistics Calculator** — Run normality, omnibus, and post-hoc statistical tests and create annotated figures including Box, Bar, Violin, Swarm, Strip, Boxen, and the new **Point Plot (`Plots.pointplot()`)**.
+- **Molecule Drawer** — Draw 2D chemical structures interactively and convert between drawings and SMILES strings.
+- **Changelog** — View application release history and `py50` version updates.
+"""
+)
+
+st.markdown(f"Further information for py50 can be found on the GitHub repository [here]({github_url}).")
+st.markdown(f"Documentation can be found [here]({docs_url}).")
+st.markdown(f"If you are interested in citing py50, you are welcome to use the Zenodo link [here]({zenodo_url}).")

@@ -1,37 +1,51 @@
+"""Statistics Calculator page for normality, omnibus, post-hoc tests, and plots."""
+
+from __future__ import annotations
+
 import streamlit as st
-import pandas as pd
+
+from page.functions.common import inject_page_css, render_tabular_input
 from page.functions.stat_func import Stats_Logic
-from page.functions.statistics_page_helpers import (
-    load_page_css,
-    render_page_title,
-    render_data_input,
-    render_statistics_page,
+
+TUTORIAL_URL = "https://github.com/tlint101/py50/blob/main/tutorials/006_statistics_quickstart.ipynb"
+DATASETS_URL = "https://github.com/tlint101/py50-streamlit/tree/main/dataset"
+
+inject_page_css()
+
+st.title("Statistics Calculator")
+st.markdown(
+    f"""
+The Statistics Calculator analyzes grouped datasets using up to three columns:
+
+- **Group** — primary categorical factor
+- **Dependent Variable** — numeric measurement to compare
+- **Subgroup** *(optional)* — secondary grouping/subject factor depending on the selected test
+
+Run **normality**, **omnibus**, and **post-hoc** tests, then visualize significance directly on
+**Box Plot**, **Bar Plot**, **Violin Plot**, **Swarm Plot**, **Strip Plot**, **Boxen Plot**,
+**Point Plot**, or a **P-Value Matrix** heatmap.
+
+For details on how statistical testing and plotting work in `py50`, see the
+[statistics quickstart tutorial]({TUTORIAL_URL}) and
+[sample datasets]({DATASETS_URL}).
+"""
 )
 
-tutorial = 'https://github.com/tlint101/py50/blob/main/tutorials/006_statistics_quickstart.ipynb'
-datasets = 'https://github.com/tlint101/py50-streamlit/tree/main/dataset'
-
-# Load page styling
-load_page_css()
-
-# Render page title and description
-render_page_title(tutorial, datasets)
-
-# User selects data input method
 option = st.radio(
-    'Paste Data or upload .csv file',
-    ('Paste Data', 'Upload CSV File'))
+    "Choose data input method",
+    ("Load Sample Dataset", "Upload CSV File", "Paste Data"),
+    horizontal=True,
+    key="stats_input_option",
+)
 
-stats = Stats_Logic()
+data, paste = render_tabular_input(
+    option=option,
+    category="statistics",
+    paste_columns=["Group", "Dependent Variable", "Subgroup"],
+    state_prefix="stats",
+    page_key="stats",
+)
 
-# Handle data input
-uploaded_file, paste = render_data_input(option)
-
-if uploaded_file is not None:
-    # Render statistics page for uploaded file
-    render_statistics_page(stats, uploaded_file, paste=False)
-
-elif option == 'Paste Data':
-    # Render statistics page for pasted data
-    rendered_df, paste = render_data_input(option)
-    render_statistics_page(stats, rendered_df, paste=True)
+if data is not None and not data.empty:
+    st.subheader("Select Columns for Calculation")
+    Stats_Logic().stats_program(data=data, paste=paste)

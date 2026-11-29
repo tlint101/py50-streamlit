@@ -1,0 +1,18 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# macOS & IDE artifacts
+.DS_Store
+.idea/
+*.iml
+
+# Jupyter & local scratch files
+.ipynb_checkpoints/
