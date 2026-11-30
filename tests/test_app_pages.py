@@ -75,6 +75,7 @@ def test_apptest_changelog_page() -> None:
 
     all_markdown = "\n".join(m.value for m in at.markdown)
     assert f"py50 v{py50.__version__}" in all_markdown
+    assert "2026.11.30" in all_markdown
     assert "2026.11.29" in all_markdown
     assert "2026.07.30" in all_markdown
     assert "2024.12.14" in all_markdown

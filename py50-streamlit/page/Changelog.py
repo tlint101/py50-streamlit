@@ -12,7 +12,21 @@ py50_version = get_py50_version()
 
 st.markdown("# :red[**Changelog**]")
 
-st.markdown("## :rainbow[**2026.11.29**]")
+st.markdown("## :rainbow[**2026.11.30**]")
+st.markdown(
+    """
+##### :green[**New Features**] ✨
+- Added **Show Error Bars** replicate error-bar support for **Single Plot** and **Multi-Curve Plot** in Plot Curves, with automatic replicate column selection and sidebar **Error Bar Type** (`sd`, `se`, `pi`, `ci`) and **Marker Size** controls *(automatically disabled on Grid Plot, where `py50 1.3.0` does not support replicate error bars)*.
+
+##### :green[**UI & Display Improvements**] 🎨
+- Improved on-screen plot sizing in **Plot Curves** by centering Single, Multi-Curve, and Grid figures inside constrained columns with cleaner default figure dimensions (`6.5 × 5.0` in for Single/Multi-Curve, `9.0 × 5.5` in for Grid, `0.5`-inch slider steps) while preserving full-resolution PNG exports.
+- Centered and constrained the **Normality Plot** in **Statistics Calculator** to better fit desktop screens.
+"""
+)
+
+st.divider()
+
+st.markdown("## **2026.11.29**")
 st.markdown(
     f"""
 ##### :green[**Major Changes**] 🎉

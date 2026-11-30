@@ -964,14 +964,16 @@ def _render_normality_plot_fragment(selected_data: pd.DataFrame, dv_col: str) ->
     try:
         for msg in user_warnings:
             st.info(msg)
-        st.pyplot(fig, width="stretch")
-        png_bytes = fig_to_png_bytes(fig, dpi=300)
-        download_png_button(
-            png_bytes,
-            file_name="py50_normality.png",
-            label="Download Normality Plot",
-            key="stats_normality_png_download",
-        )
+        _, norm_col, _ = st.columns([0.6, 2.4, 0.6])
+        with norm_col:
+            st.pyplot(fig, width="stretch")
+            png_bytes = fig_to_png_bytes(fig, dpi=300)
+            download_png_button(
+                png_bytes,
+                file_name="py50_normality.png",
+                label="Download Normality Plot",
+                key="stats_normality_png_download",
+            )
     finally:
         plt.close(fig)
 

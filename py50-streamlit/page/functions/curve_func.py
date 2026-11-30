@@ -49,6 +49,12 @@ LEGEND_LOCATIONS: tuple[str, ...] = (
     "center",
 )
 MARKER_OPTIONS: tuple[str, ...] = ("o", "^", "s", "D", "v", "<", ">", "p", "x", "+", "*")
+ERRORBAR_LABELS: dict[str, str] = {
+    "sd": "Standard Deviation ('sd')",
+    "se": "Standard Error ('se')",
+    "pi": "Percentile Interval ('pi')",
+    "ci": "Confidence Interval ('ci')",
+}
 FONT_FAMILIES: tuple[str, ...] = ("DejaVu Sans", "sans-serif", "serif", "monospace")
 DPI_OPTIONS: tuple[int, ...] = (150, 300, 600)
 
@@ -175,17 +181,43 @@ def infer_default_ic50_columns(
     return _fallback(name_idx), _fallback(conc_idx), _fallback(resp_idx)
 
 
+def infer_default_replicate_columns(
+    columns: list[str],
+    name_col: str,
+    conc_col: str,
+) -> list[str]:
+    """Infer default replicate response columns (2+) excluding name/concentration columns."""
+    candidates = [col for col in columns if col not in {name_col, conc_col}]
+    if len(candidates) <= 2:
+        return candidates
+
+    summary_tokens = ("avg", "average", "mean", "std", "sd", "sem", "err")
+    non_summary = [
+        col
+        for col in candidates
+        if not any(tok in str(col).strip().lower() for tok in summary_tokens)
+    ]
+    if len(non_summary) >= 2:
+        return non_summary
+    return candidates[:2]
+
+
 def prepare_curve_dataframe(
     df: pd.DataFrame,
     name_col: str,
     conc_col: str,
-    resp_col: str,
+    resp_col: str | list[str],
 ) -> tuple[pd.DataFrame, int]:
     """Validate and coerce selected curve columns to clean types.
 
+    Supports either a single response column name or a list of replicate columns.
     Returns ``(clean_df, dropped_row_count)``.
     """
-    subset = df[[name_col, conc_col, resp_col]].copy()
+    resp_cols = [resp_col] if isinstance(resp_col, str) else list(resp_col)
+    if not resp_cols:
+        return pd.DataFrame(columns=[name_col, conc_col]), len(df)
+
+    subset = df[[name_col, conc_col, *resp_cols]].copy()
     initial_rows = len(subset)
 
     raw_names = subset[name_col]
@@ -193,12 +225,13 @@ def prepare_curve_dataframe(
     subset[name_col] = raw_names.astype(str).str.strip()
 
     subset[conc_col] = pd.to_numeric(subset[conc_col], errors="coerce")
-    subset[resp_col] = pd.to_numeric(subset[resp_col], errors="coerce")
+    valid_mask = valid_name & subset[conc_col].notna() & np.isfinite(subset[conc_col])
 
-    valid_conc = subset[conc_col].notna() & np.isfinite(subset[conc_col])
-    valid_resp = subset[resp_col].notna() & np.isfinite(subset[resp_col])
+    for col in resp_cols:
+        subset[col] = pd.to_numeric(subset[col], errors="coerce")
+        valid_mask &= subset[col].notna() & np.isfinite(subset[col])
 
-    cleaned = subset.loc[valid_name & valid_conc & valid_resp].reset_index(drop=True)
+    cleaned = subset.loc[valid_mask].reset_index(drop=True)
     dropped = initial_rows - len(cleaned)
     return cleaned, dropped
 
@@ -209,7 +242,7 @@ def build_curve_figure(
     fig_type: str,
     name_col: str,
     conc_col: str,
-    resp_col: str,
+    resp_col: str | list[str],
     query: str | None = None,
     title: str | None = None,
     titlesize: int = 16,
@@ -224,7 +257,9 @@ def build_curve_figure(
     ymin: float | None = None,
     line_color: str | list[str] | tuple[str, ...] = "black",
     line_width: float = 1.5,
+    errorbar: str | None = "sd",
     marker: str | list[str] | tuple[str, ...] = "o",
+    markersize: int = 8,
     legend: bool = False,
     legend_loc: str = "best",
     box: bool = False,
@@ -244,6 +279,12 @@ def build_curve_figure(
     Guarantees no stray Matplotlib figures remain open if py50 raises mid-render.
     Returns ``(figure, filtered_user_warnings)``.
     """
+    if fig_type == "Grid Plot" and isinstance(resp_col, list):
+        raise ValueError(
+            "Grid Plot requires a single response column "
+            "(py50 1.3.0 grid_curve_plot does not support replicate error bars)."
+        )
+
     before_fignums = set(plt.get_fignums())
     plot_data = PlotCurve(
         data=df,
@@ -274,7 +315,9 @@ def build_curve_figure(
                         ymin=ymin,
                         line_color=line_color,
                         line_width=float(line_width),
+                        errorbar=errorbar,
                         marker=marker,
+                        markersize=int(markersize),
                         legend=legend,
                         legend_loc=legend_loc,
                         box=box,
@@ -305,7 +348,9 @@ def build_curve_figure(
                         ymin=ymin,
                         line_color=line_color,
                         line_width=float(line_width),
+                        errorbar=errorbar,
                         marker=marker,
+                        markersize=int(markersize),
                         legend=legend,
                         legend_loc=legend_loc,
                         box_target=box_target,
@@ -524,6 +569,7 @@ class Plot_Logic:
         *,
         fig_type: str,
         unique_compounds: list[str],
+        show_errorbars: bool = False,
     ) -> tuple[dict[str, Any], list[str]]:
         """Render organized sidebar expanders inside a st.form to avoid rerun lag."""
         slug_map = {
@@ -534,8 +580,8 @@ class Plot_Logic:
         slug = slug_map[fig_type]
         default_titlesize = {"Single Plot": 16, "Multi-Curve Plot": 12, "Grid Plot": 20}[fig_type]
         default_axis_fontsize = {"Single Plot": 14, "Multi-Curve Plot": 10, "Grid Plot": 14}[fig_type]
-        default_width = 10 if fig_type == "Grid Plot" else 8
-        default_height = 6
+        default_width = 9.0 if fig_type == "Grid Plot" else 6.5
+        default_height = 5.5 if fig_type == "Grid Plot" else 5.0
 
         form_warnings: list[str] = []
 
@@ -610,7 +656,9 @@ class Plot_Logic:
                 if tick_warning:
                     form_warnings.append(tick_warning)
 
-            with st.expander("Line & Layout Style", expanded=False):
+            with st.expander("Line & Layout Style", expanded=show_errorbars):
+                errorbar: str | None = "sd"
+                markersize = 8
                 if fig_type == "Single Plot":
                     line_color_raw = st.text_input(
                         "Line Color",
@@ -640,6 +688,24 @@ class Plot_Logic:
                         index=0,
                         key=f"curves_{slug}_marker",
                     )
+                    if show_errorbars:
+                        errorbar = st.selectbox(
+                            "Error Bar Type",
+                            options=list(ERRORBAR_LABELS.keys()),
+                            format_func=lambda k: ERRORBAR_LABELS[k],
+                            index=0,
+                            key=f"curves_{slug}_errorbar",
+                        )
+                        markersize = int(
+                            st.slider(
+                                "Marker Size",
+                                min_value=2,
+                                max_value=20,
+                                value=8,
+                                step=1,
+                                key=f"curves_{slug}_markersize",
+                            )
+                        )
                     column_num = 2
                 elif fig_type == "Multi-Curve Plot":
                     line_color_raw = st.text_input(
@@ -667,6 +733,24 @@ class Plot_Logic:
                         key=f"curves_{slug}_marker",
                     )
                     marker = parse_csv_tokens(marker_raw, CBMARKERS)
+                    if show_errorbars:
+                        errorbar = st.selectbox(
+                            "Error Bar Type",
+                            options=list(ERRORBAR_LABELS.keys()),
+                            format_func=lambda k: ERRORBAR_LABELS[k],
+                            index=0,
+                            key=f"curves_{slug}_errorbar",
+                        )
+                        markersize = int(
+                            st.slider(
+                                "Marker Size",
+                                min_value=2,
+                                max_value=20,
+                                value=8,
+                                step=1,
+                                key=f"curves_{slug}_markersize",
+                            )
+                        )
                     column_num = 2
                 else:
                     line_color_raw = st.text_input(
@@ -794,18 +878,18 @@ class Plot_Logic:
             with st.expander("Figure Size & Export", expanded=False):
                 fig_width = st.slider(
                     "Figure Width (inches)",
-                    min_value=2,
-                    max_value=20,
-                    value=default_width,
-                    step=1,
+                    min_value=2.0,
+                    max_value=20.0,
+                    value=float(default_width),
+                    step=0.5,
                     key=f"curves_{slug}_width",
                 )
                 fig_height = st.slider(
                     "Figure Height (inches)",
-                    min_value=2,
-                    max_value=20,
-                    value=default_height,
-                    step=1,
+                    min_value=2.0,
+                    max_value=20.0,
+                    value=float(default_height),
+                    step=0.5,
                     key=f"curves_{slug}_height",
                 )
                 dpi = int(
@@ -845,7 +929,9 @@ class Plot_Logic:
             "xscale_ticks": xscale_ticks,
             "line_color": line_color,
             "line_width": line_width,
+            "errorbar": errorbar,
             "marker": marker,
+            "markersize": markersize,
             "legend": show_legend,
             "legend_loc": legend_loc,
             "box": box,
@@ -885,6 +971,11 @@ class Plot_Logic:
             if widget_key in st.session_state and st.session_state[widget_key] not in col_header:
                 del st.session_state[widget_key]
 
+        can_use_errorbars = len(col_header) >= 4
+        current_fig_type = st.session_state.get("curves_fig_type", PLOT_TYPES[0])
+        errorbars_requested = bool(st.session_state.get("curves_show_errorbars", False))
+        use_errorbars = errorbars_requested and can_use_errorbars and current_fig_type != "Grid Plot"
+
         col1, col2, col3 = st.columns(3)
         with col1:
             name_col = st.selectbox(
@@ -901,24 +992,96 @@ class Plot_Logic:
                 key="curves_conc_col",
             )
         with col3:
-            resp_col = st.selectbox(
-                "Response Column",
-                options=col_header,
-                index=resp_idx,
-                key="curves_resp_col",
-            )
+            if use_errorbars:
+                replicate_options = [c for c in col_header if c not in {name_col, conc_col}]
+                rep_sig = (tuple(col_header), name_col, conc_col)
+                existing_reps = st.session_state.get("curves_resp_cols")
+                if (
+                    existing_reps is None
+                    or st.session_state.get("curves_resp_cols_sig") != rep_sig
+                    or any(c not in replicate_options for c in existing_reps)
+                ):
+                    st.session_state["curves_resp_cols"] = infer_default_replicate_columns(
+                        col_header, name_col, conc_col
+                    )
+                    st.session_state["curves_resp_cols_sig"] = rep_sig
+                resp_col: str | list[str] = st.multiselect(
+                    "Replicate Response Columns (2+)",
+                    options=replicate_options,
+                    key="curves_resp_cols",
+                )
+            else:
+                resp_col = st.selectbox(
+                    "Response Column",
+                    options=col_header,
+                    index=resp_idx,
+                    key="curves_resp_col",
+                )
 
-        if len({name_col, conc_col, resp_col}) != 3:
+        fig_col, err_col = st.columns([3, 1.3], vertical_alignment="center")
+        with fig_col:
+            st.subheader("Select Figure Type")
+            fig_type = st.radio(
+                "Select Figure Type",
+                options=PLOT_TYPES,
+                captions=PLOT_CAPTIONS,
+                horizontal=True,
+                label_visibility="collapsed",
+                key="curves_fig_type",
+            )
+        with err_col:
+            st.subheader("Error Bars")
+            show_errorbars = st.checkbox(
+                "Show Error Bars",
+                disabled=not (can_use_errorbars and fig_type != "Grid Plot"),
+                help=(
+                    "Plot replicate error bars using 2 or more response columns "
+                    "(supported on Single Plot and Multi-Curve Plot in py50 1.3.0)."
+                ),
+                key="curves_show_errorbars",
+            )
+            if fig_type == "Grid Plot":
+                st.caption("Not supported on Grid Plot in py50 1.3.0.")
+            elif not can_use_errorbars:
+                st.caption("Requires at least 2 replicate response columns (4+ columns total).")
+            elif show_errorbars:
+                st.caption("Configure Error Bar Type & Marker Size in the sidebar.")
+
+        active_errorbars = show_errorbars and can_use_errorbars and fig_type != "Grid Plot"
+
+        if name_col == conc_col:
             st.warning(
-                "Please select three distinct columns for Compound Name, "
-                "Concentration, and Response."
+                "Please select distinct columns for Compound Name and Concentration."
             )
             return
+
+        if active_errorbars:
+            if not isinstance(resp_col, list) or len(resp_col) < 2:
+                st.warning(
+                    "Please select at least 2 replicate response columns above to plot "
+                    "error bars, or uncheck **Show Error Bars**."
+                )
+                return
+            saved_resp = (
+                saved_cols.get("resp")
+                if isinstance(saved_cols, dict) and saved_cols.get("resp") in col_header
+                else resp_col[0]
+            )
+        else:
+            if not isinstance(resp_col, str):
+                resp_col = col_header[resp_idx]
+            if len({name_col, conc_col, resp_col}) != 3:
+                st.warning(
+                    "Please select three distinct columns for Compound Name, "
+                    "Concentration, and Response."
+                )
+                return
+            saved_resp = resp_col
 
         st.session_state["ic50_cols"] = {
             "name": name_col,
             "conc": conc_col,
-            "resp": resp_col,
+            "resp": saved_resp,
         }
 
         prepared_df, dropped_rows = prepare_curve_dataframe(
@@ -946,16 +1109,6 @@ class Plot_Logic:
         if not unique_compounds:
             st.error("No valid compound names found in the selected name column.")
             return
-
-        st.subheader("Select Figure Type")
-        fig_type = st.radio(
-            "Select Figure Type",
-            options=PLOT_TYPES,
-            captions=PLOT_CAPTIONS,
-            horizontal=True,
-            label_visibility="collapsed",
-            key="curves_fig_type",
-        )
 
         query_drug: str | None = None
         if fig_type == "Single Plot":
@@ -1002,6 +1155,7 @@ class Plot_Logic:
         options, form_warnings = self._collect_sidebar_options(
             fig_type=fig_type,
             unique_compounds=unique_compounds,
+            show_errorbars=active_errorbars,
         )
         for msg in form_warnings:
             st.warning(msg)
@@ -1014,15 +1168,24 @@ class Plot_Logic:
         file_name = file_name_map[fig_type]
         dpi = int(options.pop("dpi"))
 
-        st.caption(
+        caption_parts = [
             f"X-axis display unit: **{options['conc_unit']}** "
             "(py50 assumes input concentrations are in **nM** and converts them automatically)."
-        )
+        ]
+        if active_errorbars and isinstance(resp_col, list):
+            eb_label = ERRORBAR_LABELS.get(str(options.get("errorbar")), str(options.get("errorbar")))
+            caption_parts.append(
+                f"Replicate error bars ({eb_label}) across: **{', '.join(resp_col)}**."
+            )
+        st.caption(" ".join(caption_parts))
 
         before_fignums = set(plt.get_fignums())
         fig: plt.Figure | None = None
         png_bytes: bytes | None = None
         user_warnings: list[str] = []
+
+        col_ratios = [0.35, 3.0, 0.35] if fig_type == "Grid Plot" else [0.9, 2.0, 0.9]
+        _, plot_col, _ = st.columns(col_ratios)
 
         try:
             with st.spinner("Fitting 4PL curve and generating figure..."):
@@ -1035,7 +1198,8 @@ class Plot_Logic:
                     query=query_drug,
                     **options,
                 )
-            st.pyplot(fig, width="stretch")
+            with plot_col:
+                st.pyplot(fig, width="stretch")
             png_bytes = fig_to_png_bytes(fig, dpi=dpi)
         except Exception as exc:
             st.error(
@@ -1053,9 +1217,10 @@ class Plot_Logic:
             st.info(warn_msg)
 
         if png_bytes is not None:
-            download_png_button(
-                png_bytes,
-                file_name=file_name,
-                label="Download Figure (PNG)",
-                key=f"curves_download_{fig_type.lower().replace(' ', '_').replace('-', '_')}",
-            )
+            with plot_col:
+                download_png_button(
+                    png_bytes,
+                    file_name=file_name,
+                    label="Download Figure (PNG)",
+                    key=f"curves_download_{fig_type.lower().replace(' ', '_').replace('-', '_')}",
+                )

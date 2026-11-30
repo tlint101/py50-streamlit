@@ -15,6 +15,7 @@ from page.functions.curve_func import (
     build_curve_figure,
     get_default_xscale_ticks,
     infer_default_ic50_columns,
+    infer_default_replicate_columns,
     parse_csv_tokens,
     parse_xscale_ticks,
     prepare_curve_dataframe,
@@ -377,4 +378,121 @@ def test_apptest_multipage_navigation_calculator_to_plot_curves_handoff() -> Non
     assert at.radio(key="curves_input_option").value == "Upload CSV File"
     assert any("multiple_example.csv" in c.value for c in at.caption)
     assert at.selectbox(key="curves_resp_col").value == "% Inhibition 2"
+    assert len(plt.get_fignums()) == 0
+
+
+def test_infer_default_replicate_columns_and_prepare_multi_response() -> None:
+    cols = [
+        "Compound Name",
+        "Compound Conc",
+        "% Inhibition 1",
+        "% Inhibition 2",
+        "% Inhibition Avg",
+    ]
+    assert infer_default_replicate_columns(cols, "Compound Name", "Compound Conc") == [
+        "% Inhibition 1",
+        "% Inhibition 2",
+    ]
+
+    dirty = pd.DataFrame(
+        {
+            "Name": ["C1", "C1", "C2"],
+            "Conc": ["10", "100", "10"],
+            "Rep1": ["20", "bad", "80"],
+            "Rep2": ["25", "70", "85"],
+        }
+    )
+    clean, dropped = prepare_curve_dataframe(dirty, "Name", "Conc", ["Rep1", "Rep2"])
+    assert dropped == 1
+    assert len(clean) == 2
+    assert list(clean.columns) == ["Name", "Conc", "Rep1", "Rep2"]
+
+
+@pytest.mark.parametrize("fig_type", ["Single Plot", "Multi-Curve Plot"])
+@pytest.mark.parametrize("errorbar", ["sd", "se", "pi", "ci"])
+def test_build_curve_figure_replicate_errorbars(fig_type: str, errorbar: str) -> None:
+    df = load_sample_dataset(str(IC50_DATASET_DIR / "multiple_example.csv"))
+    query = str(df["Compound Name"].iloc[0]) if fig_type == "Single Plot" else None
+    fig, _ = build_curve_figure(
+        df,
+        fig_type=fig_type,
+        name_col="Compound Name",
+        conc_col="Compound Conc",
+        resp_col=["% Inhibition 1", "% Inhibition 2"],
+        query=query,
+        title=f"{fig_type} ({errorbar})",
+        conc_unit="µM",
+        xscale="log",
+        xscale_ticks=(-2.5, 2.5),
+        line_color="black" if fig_type == "Single Plot" else CBPALETTE,
+        marker="o" if fig_type == "Single Plot" else CBMARKERS,
+        errorbar=errorbar,
+        markersize=9,
+        legend=True,
+    )
+    try:
+        assert isinstance(fig, plt.Figure)
+        assert len(fig.axes) >= 1
+    finally:
+        plt.close(fig)
+    assert len(plt.get_fignums()) == 0
+
+
+def test_build_curve_figure_grid_plot_rejects_replicate_list() -> None:
+    df = load_sample_dataset(str(IC50_DATASET_DIR / "multiple_example.csv"))
+    with pytest.raises(ValueError, match="Grid Plot requires a single response column"):
+        build_curve_figure(
+            df,
+            fig_type="Grid Plot",
+            name_col="Compound Name",
+            conc_col="Compound Conc",
+            resp_col=["% Inhibition 1", "% Inhibition 2"],
+        )
+    assert len(plt.get_fignums()) == 0
+
+
+def test_apptest_plot_curves_errorbars_toggle_and_grid_guard() -> None:
+    at = AppTest.from_file(PLOT_CURVES_PAGE, default_timeout=20).run()
+    assert len(at.exception) == 0
+    assert at.checkbox(key="curves_show_errorbars").value is False
+    assert at.checkbox(key="curves_show_errorbars").disabled is False
+
+    # Enable error bars on Single Plot -> auto-selects replicate columns and renders
+    at.checkbox(key="curves_show_errorbars").set_value(True).run()
+    assert len(at.exception) == 0
+    assert len(at.error) == 0
+    assert at.multiselect(key="curves_resp_cols").value == [
+        "% Inhibition 1",
+        "% Inhibition 2",
+    ]
+    assert at.sidebar.selectbox(key="curves_single_errorbar").value == "sd"
+    assert at.sidebar.slider(key="curves_single_markersize").value == 8
+    assert len(plt.get_fignums()) == 0
+
+    # Switch to Multi-Compound sample and Multi-Curve Plot with error bars
+    at.selectbox(key="curves_sample_select").set_value(
+        "Multiple Compounds (multiple_example.csv)"
+    ).run()
+    at.radio(key="curves_fig_type").set_value("Multi-Curve Plot").run()
+    assert len(at.exception) == 0
+    assert len(at.error) == 0
+    assert at.sidebar.selectbox(key="curves_multi_errorbar").value == "sd"
+    at.sidebar.selectbox(key="curves_multi_errorbar").set_value("se")
+    at.sidebar.slider(key="curves_multi_markersize").set_value(10)
+    at.sidebar.button[0].click().run()
+    assert len(at.exception) == 0
+    assert len(at.error) == 0
+    assert len(plt.get_fignums()) == 0
+
+    # Deselecting down to 1 replicate shows a clear warning without crashing
+    at.multiselect(key="curves_resp_cols").set_value(["% Inhibition 1"]).run()
+    assert len(at.exception) == 0
+    assert any("at least 2 replicate" in w.value for w in at.warning)
+    assert len(plt.get_fignums()) == 0
+
+    # Switching to Grid Plot disables the checkbox and renders cleanly with a single response col
+    at.radio(key="curves_fig_type").set_value("Grid Plot").run()
+    assert len(at.exception) == 0
+    assert len(at.error) == 0
+    assert at.checkbox(key="curves_show_errorbars").disabled is True
     assert len(plt.get_fignums()) == 0

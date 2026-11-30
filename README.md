@@ -42,6 +42,7 @@ Additional features are being implemented alongside ongoing py50 releases. Curre
 
 - [x] Refactor code for application maintainability
 - [x] Upgrade to py50 1.3.0 and add `Plots.pointplot()` support
+- [ ] Add replicate error-bar support for Grid Plot (`PlotCurve.grid_curve_plot()`) once supported in `py50`
 
 ## Citation
 
